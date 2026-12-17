@@ -181,17 +181,13 @@ class _LoginScreenState extends State<LoginScreen> with SingleTickerProviderStat
                 children: [
                   // App Emblem
                   Center(
-                    child: Container(
-                      width: 80,
-                      height: 80,
-                      decoration: BoxDecoration(
-                        color: theme.colorScheme.primaryContainer,
-                        shape: BoxShape.circle,
-                      ),
-                      child: Icon(
-                        Icons.location_city_rounded,
-                        size: 44,
-                        color: theme.colorScheme.primary,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(22),
+                      child: Image.asset(
+                        'assets/icon/app_icon.png',
+                        width: 84,
+                        height: 84,
+                        fit: BoxFit.cover,
                       ),
                     ),
                   ),

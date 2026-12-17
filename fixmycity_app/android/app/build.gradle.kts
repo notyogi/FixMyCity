@@ -29,6 +29,11 @@ android {
         versionName = flutter.versionName
     }
 
+    androidResources {
+        // Omit the default ".*" exclusion so Flutter's .env asset is packaged into the APK.
+        ignoreAssetsPattern = "!.svn:!.git:!.ds_store:!*.scc:<dir>_*:!CVS:!thumbs.db:!picasa.ini:!*~"
+    }
+
     buildTypes {
         release {
             // TODO: Add your own signing config for the release build.

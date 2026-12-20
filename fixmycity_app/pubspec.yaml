@@ -48,6 +48,8 @@ dependencies:
   path: ^1.9.1
   connectivity_plus: ^7.3.1
   uuid: ^4.6.0
+  flutter_map: ^8.4.0
+  latlong2: ^0.10.1
 
 dev_dependencies:
   flutter_test:

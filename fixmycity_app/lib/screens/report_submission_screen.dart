@@ -1,14 +1,17 @@
 import 'dart:io';
 import 'package:camera/camera.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_map/flutter_map.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:image_picker/image_picker.dart';
+import 'package:latlong2/latlong.dart';
 import '../models/report_model.dart';
 import '../providers/new_report_provider.dart';
 import '../services/location_service.dart';
 import '../services/api_service.dart';
 import '../services/cloudinary_service.dart';
 import 'login_screen.dart';
+import 'map_pin_picker_screen.dart';
 
 class ReportSubmissionScreen extends ConsumerStatefulWidget {
   const ReportSubmissionScreen({super.key});
@@ -29,7 +32,12 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
   bool _cameraError = false;
   String? _cameraErrorMessage;
   String? _capturedPhotoPath;
+  bool _isPhotoFromCamera = true;
   bool _isFetchingLocation = false;
+  double? _capturedLatitude;
+  double? _capturedLongitude;
+  String _locationSource = 'gps'; // 'gps' or 'manual'
+  Future<LocationResult>? _pendingLocationFuture;
 
   // Step 2: Tagging state
   IssueType? _selectedIssueType;
@@ -151,12 +159,44 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
       return;
     }
 
+    // Start capturing device GPS immediately in parallel with the shutter
+    // so coordinates are locked in at capture time even if the user goes offline.
+    final locationFuture = LocationService().fetchCurrentLocation();
+    setState(() {
+      _isPhotoFromCamera = true;
+      _isFetchingLocation = true;
+      _capturedLatitude = null;
+      _capturedLongitude = null;
+      _locationSource = 'gps';
+      _pendingLocationFuture = locationFuture;
+    });
+
+    locationFuture.then((locationResult) {
+      if (!mounted) return;
+      if (locationResult.isSuccess && locationResult.position != null) {
+        final pos = locationResult.position!;
+        setState(() {
+          _capturedLatitude = pos.latitude;
+          _capturedLongitude = pos.longitude;
+          _isFetchingLocation = false;
+        });
+        ref.read(newReportProvider.notifier).setLocation(pos.latitude, pos.longitude);
+      } else {
+        setState(() => _isFetchingLocation = false);
+      }
+    });
+
     try {
       final XFile photo = await _cameraController!.takePicture();
+      if (!mounted) return;
       setState(() {
         _capturedPhotoPath = photo.path;
       });
+      ref.read(newReportProvider.notifier).setImagePath(photo.path);
     } catch (e) {
+      if (mounted) {
+        setState(() => _isFetchingLocation = false);
+      }
       _showSnackBar('Failed to capture photo: $e', isError: true);
     }
   }
@@ -168,22 +208,81 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
         source: ImageSource.gallery,
         imageQuality: 85,
       );
-      if (photo != null && mounted) {
-        setState(() {
-          _capturedPhotoPath = photo.path;
-        });
-      }
+      if (photo == null || !mounted) return;
+
+      setState(() {
+        _capturedPhotoPath = photo.path;
+        _isPhotoFromCamera = false;
+        _capturedLatitude = null;
+        _capturedLongitude = null;
+        _locationSource = 'manual';
+        _pendingLocationFuture = null;
+        _isFetchingLocation = false;
+      });
+      ref.read(newReportProvider.notifier).setImagePath(photo.path);
+
+      // Gallery uploads may be submitted later away from the site,
+      // so open the Map Pin Picker to let the citizen pin the exact location.
+      await _openMapPinPickerAndAdvance();
     } catch (e) {
       _showSnackBar('Failed to pick photo from gallery: $e', isError: true);
+    }
+  }
+
+  Future<void> _openMapPinPickerAndAdvance({bool advanceToStep2 = true}) async {
+    final LatLng? picked = await Navigator.of(context).push<LatLng>(
+      MaterialPageRoute(
+        builder: (_) => MapPinPickerScreen(
+          initialLatitude: _capturedLatitude,
+          initialLongitude: _capturedLongitude,
+          title: 'Pin Issue Location',
+        ),
+      ),
+    );
+
+    if (picked == null || !mounted) return;
+
+    setState(() {
+      _capturedLatitude = picked.latitude;
+      _capturedLongitude = picked.longitude;
+      _locationSource = 'manual';
+    });
+
+    if (_capturedPhotoPath != null) {
+      ref.read(newReportProvider.notifier).setImagePath(_capturedPhotoPath!);
+    }
+    ref.read(newReportProvider.notifier).setLocation(picked.latitude, picked.longitude);
+
+    _showSnackBar(
+      'Location pinned (${picked.latitude.toStringAsFixed(4)}, ${picked.longitude.toStringAsFixed(4)})',
+      isSuccess: true,
+    );
+
+    if (advanceToStep2) {
+      _goToStep(1);
     }
   }
 
   Future<void> _confirmPhotoAndFetchLocation() async {
     if (_capturedPhotoPath == null) return;
 
+    // For gallery photos without a pinned location yet, open the Map Pin Picker.
+    if (!_isPhotoFromCamera && (_capturedLatitude == null || _capturedLongitude == null)) {
+      await _openMapPinPickerAndAdvance();
+      return;
+    }
+
+    // If GPS was already locked at capture time (or pinned on map), proceed immediately.
+    if (_capturedLatitude != null && _capturedLongitude != null) {
+      ref.read(newReportProvider.notifier).setImagePath(_capturedPhotoPath!);
+      ref.read(newReportProvider.notifier).setLocation(_capturedLatitude!, _capturedLongitude!);
+      _goToStep(1);
+      return;
+    }
+
     setState(() => _isFetchingLocation = true);
 
-    final locationResult = await LocationService().fetchCurrentLocation();
+    final locationResult = await (_pendingLocationFuture ?? LocationService().fetchCurrentLocation());
 
     if (!mounted) return;
     setState(() => _isFetchingLocation = false);
@@ -191,19 +290,24 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
     if (!locationResult.isSuccess || locationResult.position == null) {
       _showLocationErrorDialog(
         locationResult.errorMessage ??
-            'Could not acquire current GPS location. Location is required to submit a report.',
+            'Could not acquire current GPS location. You can retry GPS or pin the location on the map.',
       );
       return;
     }
 
     final position = locationResult.position!;
+    setState(() {
+      _capturedLatitude = position.latitude;
+      _capturedLongitude = position.longitude;
+      _locationSource = 'gps';
+    });
 
     // Persist captured media and location in Riverpod state
     ref.read(newReportProvider.notifier).setImagePath(_capturedPhotoPath!);
     ref.read(newReportProvider.notifier).setLocation(position.latitude, position.longitude);
 
     _showSnackBar(
-      'Location captured ✓ (${position.latitude.toStringAsFixed(4)}, ${position.longitude.toStringAsFixed(4)})',
+      'Location captured (${position.latitude.toStringAsFixed(4)}, ${position.longitude.toStringAsFixed(4)})',
       isSuccess: true,
     );
 
@@ -225,13 +329,22 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
             onPressed: () => Navigator.of(ctx).pop(),
             child: const Text('Cancel'),
           ),
+          OutlinedButton.icon(
+            onPressed: () {
+              Navigator.of(ctx).pop();
+              _openMapPinPickerAndAdvance();
+            },
+            icon: const Icon(Icons.map_outlined, size: 18),
+            label: const Text('Pick on Map'),
+          ),
           FilledButton.icon(
             onPressed: () {
               Navigator.of(ctx).pop();
+              _pendingLocationFuture = null;
               _confirmPhotoAndFetchLocation();
             },
             icon: const Icon(Icons.refresh_rounded, size: 18),
-            label: const Text('Retry Location'),
+            label: const Text('Retry GPS'),
           ),
         ],
       ),
@@ -574,6 +687,8 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
 
   // Preview captured photo with Retake and Use Photo options
   Widget _buildCapturedPhotoPreview(ThemeData theme) {
+    final hasLockedCoords = _capturedLatitude != null && _capturedLongitude != null;
+
     return Column(
       children: [
         Expanded(
@@ -591,9 +706,59 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
               ],
             ),
             clipBehavior: Clip.antiAlias,
-            child: Image.file(
-              File(_capturedPhotoPath!),
-              fit: BoxFit.cover,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                Image.file(
+                  File(_capturedPhotoPath!),
+                  fit: BoxFit.cover,
+                ),
+                Positioned(
+                  top: 12,
+                  left: 12,
+                  child: Container(
+                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                    decoration: BoxDecoration(
+                      color: Colors.black.withValues(alpha: 0.72),
+                      borderRadius: BorderRadius.circular(20),
+                    ),
+                    child: Row(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        if (_isFetchingLocation) ...[
+                          const SizedBox(
+                            width: 12,
+                            height: 12,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.tealAccent,
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          const Text(
+                            'Capturing GPS...',
+                            style: TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ] else if (hasLockedCoords) ...[
+                          const Icon(Icons.check_circle_rounded, color: Colors.tealAccent, size: 15),
+                          const SizedBox(width: 6),
+                          Text(
+                            _locationSource == 'gps' ? 'GPS Locked' : 'Location Pinned',
+                            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ] else ...[
+                          const Icon(Icons.pin_drop_outlined, color: Colors.amberAccent, size: 15),
+                          const SizedBox(width: 6),
+                          Text(
+                            _isPhotoFromCamera ? 'Location Needed' : 'Pin Location on Map',
+                            style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.w600),
+                          ),
+                        ],
+                      ],
+                    ),
+                  ),
+                ),
+              ],
             ),
           ),
         ),
@@ -610,6 +775,9 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
                       : () {
                           setState(() {
                             _capturedPhotoPath = null;
+                            _capturedLatitude = null;
+                            _capturedLongitude = null;
+                            _pendingLocationFuture = null;
                           });
                         },
                   icon: const Icon(Icons.replay_rounded),
@@ -631,8 +799,12 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
                           height: 18,
                           child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white),
                         )
-                      : const Icon(Icons.check_rounded),
-                  label: Text(_isFetchingLocation ? 'Acquiring GPS...' : 'Use Photo'),
+                      : Icon(!_isPhotoFromCamera && !hasLockedCoords ? Icons.map_outlined : Icons.check_rounded),
+                  label: Text(
+                    _isFetchingLocation
+                        ? 'Acquiring GPS...'
+                        : (!_isPhotoFromCamera && !hasLockedCoords ? 'Pin on Map' : 'Use Photo'),
+                  ),
                   style: FilledButton.styleFrom(
                     padding: const EdgeInsets.symmetric(vertical: 14),
                     shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(12)),
@@ -680,14 +852,14 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
                         color: Colors.black.withValues(alpha: 0.7),
                         borderRadius: BorderRadius.circular(8),
                       ),
-                      child: const Row(
+                      child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
-                          Icon(Icons.location_on, color: Colors.tealAccent, size: 14),
-                          SizedBox(width: 4),
+                          const Icon(Icons.location_on, color: Colors.tealAccent, size: 14),
+                          const SizedBox(width: 4),
                           Text(
-                            'GPS Tagged',
-                            style: TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
+                            _locationSource == 'gps' ? 'GPS Locked' : 'Map Pinned',
+                            style: const TextStyle(color: Colors.white, fontSize: 11, fontWeight: FontWeight.w600),
                           ),
                         ],
                       ),
@@ -942,14 +1114,7 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
                   ),
                   const SizedBox(height: 12),
 
-                  _buildSummaryRow(
-                    context,
-                    label: 'Location (GPS)',
-                    value: (reportState.latitude != null && reportState.longitude != null)
-                        ? '${reportState.latitude!.toStringAsFixed(5)}, ${reportState.longitude!.toStringAsFixed(5)}'
-                        : 'No coordinates attached',
-                    icon: Icons.my_location_rounded,
-                  ),
+                  _buildLocationPreviewCard(context, reportState),
 
                   if (reportState.notes != null && reportState.notes!.isNotEmpty) ...[
                     const SizedBox(height: 12),
@@ -1073,6 +1238,106 @@ class _ReportSubmissionScreenState extends ConsumerState<ReportSubmissionScreen>
       child: Text(
         sev.displayName.toUpperCase(),
         style: TextStyle(color: color, fontSize: 12, fontWeight: FontWeight.bold),
+      ),
+    );
+  }
+
+  Widget _buildLocationPreviewCard(BuildContext context, NewReportState reportState) {
+    final theme = Theme.of(context);
+    final hasCoords = reportState.latitude != null && reportState.longitude != null;
+    final lat = reportState.latitude;
+    final lng = reportState.longitude;
+
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(color: theme.dividerColor.withValues(alpha: 0.7)),
+        color: theme.colorScheme.surfaceContainerLow,
+      ),
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (hasCoords)
+            SizedBox(
+              height: 130,
+              child: FlutterMap(
+                key: ValueKey('preview_${lat}_$lng'),
+                options: MapOptions(
+                  initialCenter: LatLng(lat!, lng!),
+                  initialZoom: 16,
+                  interactionOptions: const InteractionOptions(
+                    flags: InteractiveFlag.none,
+                  ),
+                ),
+                children: [
+                  TileLayer(
+                    urlTemplate: 'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
+                    userAgentPackageName: 'com.fixmycity.app',
+                  ),
+                  MarkerLayer(
+                    markers: [
+                      Marker(
+                        point: LatLng(lat, lng),
+                        width: 40,
+                        height: 40,
+                        child: Icon(
+                          Icons.location_on_rounded,
+                          color: theme.colorScheme.primary,
+                          size: 36,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
+            child: Row(
+              children: [
+                Icon(
+                  _locationSource == 'gps' ? Icons.my_location_rounded : Icons.pin_drop_rounded,
+                  size: 18,
+                  color: theme.colorScheme.primary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _locationSource == 'gps' ? 'Captured via Device GPS' : 'Pinned on Map',
+                        style: TextStyle(
+                          fontSize: 12,
+                          color: theme.colorScheme.onSurfaceVariant,
+                          fontWeight: FontWeight.w500,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        hasCoords
+                            ? '${lat!.toStringAsFixed(5)}, ${lng!.toStringAsFixed(5)}'
+                            : 'No coordinates attached',
+                        style: const TextStyle(
+                          fontSize: 14,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton.icon(
+                  onPressed: _isSubmitting
+                      ? null
+                      : () => _openMapPinPickerAndAdvance(advanceToStep2: false),
+                  icon: const Icon(Icons.edit_location_alt_outlined, size: 17),
+                  label: const Text('Change'),
+                ),
+              ],
+            ),
+          ),
+        ],
       ),
     );
   }
